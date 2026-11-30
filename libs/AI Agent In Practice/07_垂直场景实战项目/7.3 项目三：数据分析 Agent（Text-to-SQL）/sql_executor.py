@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import sqlite3
 import time
-import signal
 import sqlparse
 import pandas as pd
 from dataclasses import dataclass
@@ -83,21 +82,11 @@ class SQLExecutor:
         conn.execute(f"PRAGMA busy_timeout = {self.timeout * 1000}")  # PRAGMA 不支持 ? 占位符，timeout 为 int，无注入风险
 
         try:
-            def _timeout_handler(signum, frame):
-                raise QueryTimeoutError(f"查询超时（>{self.timeout}s），疑似全表扫描或缺少索引。")
-
-            try:
-                signal.signal(signal.SIGALRM, _timeout_handler)
-                signal.alarm(self.timeout)
-            except (AttributeError, OSError):
-                pass
-
+            deadline = start + self.timeout
+            conn.set_progress_handler(
+                lambda: int(time.monotonic() >= deadline), 1000
+            )
             df = pd.read_sql_query(sql + ";", conn)
-
-            try:
-                signal.alarm(0)
-            except (AttributeError, OSError):
-                pass
 
             elapsed_ms = (time.monotonic() - start) * 1000
 
@@ -118,10 +107,15 @@ class SQLExecutor:
         except Exception as e:
             return ExecutionResult(
                 success=False, data=None,
-                error=f"{type(e).__name__}: {e}",
+                error=(
+                    f"查询超时（>{self.timeout}s）"
+                    if time.monotonic() >= deadline
+                    else f"{type(e).__name__}: {e}"
+                ),
                 execution_time_ms=(time.monotonic() - start) * 1000,
             )
         finally:
+            conn.set_progress_handler(None, 0)
             conn.close()
 
 
